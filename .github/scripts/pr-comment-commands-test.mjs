@@ -73,6 +73,7 @@ function fixture(body, options = {}) {
             listWorkflowRunsForRepo: () => {},
             getWorkflowRun: endpoint('get-run', {}),
             reRunWorkflowFailedJobs: endpoint('retest', {}),
+            createWorkflowDispatch: endpoint('dispatch', {}),
         },
     }};
     github.paginate = async (method, args) => {
@@ -103,6 +104,7 @@ test('parses valid commands from prose and multiple lines', () => {
         '',
         '/hold',
         '/cc @Alice Bob @alice',
+        '/classify lightweight',
         '```',
         '/unhold',
         '```',
@@ -110,6 +112,7 @@ test('parses valid commands from prose and multiple lines', () => {
         {name: 'retest'},
         {name: 'hold'},
         {name: 'cc', users: ['alice', 'bob']},
+        {name: 'classify', mode: 'lightweight'},
     ]);
 });
 
@@ -119,6 +122,8 @@ test('ignores invalid, embedded, and argument-bearing commands', async () => {
         '/cc',
         '/lgtm please',
         '/hold\textra',
+        '/classify',
+        '/classify invalid',
         '/unknown',
     ].join('\n'));
     await f.run();
@@ -190,6 +195,35 @@ test('ignores edits and ordinary issues', async () => {
     }
 });
 
+for (const permission of ['write', 'maintain', 'admin']) {
+    test(`/classify posts head-bound classification and dispatches policy for ${permission} actors`, async () => {
+        const f = fixture('/classify lightweight', {permission, user: 'maintainer'});
+        await f.run(['classify']);
+        assert.deepEqual(f.calls.map(call => call.name), ['get', 'permission', 'cc', 'dispatch', 'reaction']);
+        assert.match(f.calls[2].args.body, /^IssueSpec-Classification: lightweight 0123456789abcdef0123456789abcdef01234567/m);
+        assert.match(f.calls[2].args.body, /<!-- issue-spec-classify: comment_id=123 actor=maintainer -->/);
+        assert.deepEqual(f.calls[3].args, {
+            owner: 'apache',
+            repo: 'shenyu',
+            workflow_id: 'issue-spec-policy.yml',
+            ref: 'master',
+            inputs: {pull_request: '42'},
+        });
+    });
+}
+
+for (const [label, options] of [
+    ['read user', {permission: 'read', user: 'contributor'}],
+    ['triage user', {permission: 'triage', user: 'triager'}],
+    ['PR author without write permission', {permission: 'read', user: 'author', author: 'author'}],
+]) {
+    test(`/classify rejects ${label}`, async () => {
+        const f = fixture('/classify lightweight', options);
+        await f.run(['classify']);
+        assert.deepEqual(f.calls.map(call => call.name), ['get', 'permission']);
+    });
+}
+
 test('legacy issue manager handles reverse labels and delegates every PR command', t => {
     const directory = mkdtempSync(join(root, '.pr-comment-test-'));
     t.after(() => rmSync(directory, {recursive: true, force: true}));
@@ -216,4 +250,59 @@ test('legacy issue manager handles reverse labels and delegates every PR command
             assert.ok(requests.some(request => request.includes('-X DELETE') && request.includes('/labels/lgtm')));
         }
     }
+});
+
+test('legacy issue manager blocks protected governance labels and unauthorized /approve or /remove', t => {
+    const directory = mkdtempSync(join(root, '.pr-comment-test-'));
+    t.after(() => rmSync(directory, {recursive: true, force: true}));
+    const eventPath = join(directory, 'event.json');
+    const harness = [
+        'curl() {',
+        '  if [[ "$*" == *"/collaborators/"* ]]; then printf \'{"permission":"%s"}\' "${MOCK_PERM}"; return 0; fi',
+        '  printf "MUTATE:%s\\n" "$*" >> "${MUTATION_LOG}"',
+        '}',
+        'export -f curl',
+        'bash actions/scripts/issue-manager.sh',
+    ].join('\n');
+    const mutationLog = join(directory, 'mutations.log');
+
+    writeFileSync(eventPath, JSON.stringify({
+        action: 'created',
+        issue: {number: 42},
+        comment: {
+            body: [
+                '/approve',
+                '/confirm',
+                '/unconfirm',
+                '/classify lightweight',
+                '/remove status: accepted',
+                '/remove needs-issue',
+                '/remove issue:exempt',
+                '/remove issuespec:required',
+                '/remove issue-spec/proposal',
+                '/remove bug',
+            ].join('\n'),
+            user: {login: 'random-user'},
+        },
+    }));
+    const unauthorized = spawnSync('bash', ['-c', harness], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {...process.env, GITHUB_TOKEN: 'test-token', GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: 'apache/shenyu',
+            MOCK_PERM: 'read', MUTATION_LOG: mutationLog},
+    });
+    assert.equal(unauthorized.status, 0, unauthorized.stderr);
+    assert.equal(spawnSync('test', ['-f', mutationLog]).status, 1, 'Unauthorized actor must not mutate labels');
+
+    const authorized = spawnSync('bash', ['-c', harness], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {...process.env, GITHUB_TOKEN: 'test-token', GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: 'apache/shenyu',
+            MOCK_PERM: 'triage', MUTATION_LOG: mutationLog},
+    });
+    assert.equal(authorized.status, 0, authorized.stderr);
+    const mutations = spawnSync('cat', [mutationLog], {encoding: 'utf8'}).stdout.trim().split('\n');
+    assert.equal(mutations.length, 2, mutations.join('\n'));
+    assert.ok(mutations[0].includes('approved'));
+    assert.ok(mutations[1].includes('-X DELETE') && mutations[1].includes('/labels/bug'));
 });

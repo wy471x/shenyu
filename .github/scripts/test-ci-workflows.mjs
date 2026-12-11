@@ -37,7 +37,7 @@ const { Filter, yaml } = context.module.exports;
 const workflows = new Map(readdirSync(resolve(root, '.github/workflows')).filter(name => name.endsWith('.yml'))
   .map(name => [name, yaml.load(readFileSync(resolve(root, '.github/workflows', name), 'utf8'))]));
 
-test('IssueSpec PR events use read-only steps and leave Check Runs writes to trusted triggers', () => {
+test('IssueSpec PR events use read-only steps and isolate check writes from triage label writes', () => {
   const { jobs, on, permissions } = workflows.get('issue-spec-policy.yml');
   assert.deepEqual(Object.keys(permissions), []);
   const signal = workflows.get('issue-spec-pr-update.yml');
@@ -45,17 +45,54 @@ test('IssueSpec PR events use read-only steps and leave Check Runs writes to tru
   assert.ok(signal.on.pull_request.types.includes('synchronize'));
   assert.ok(signal.on.pull_request.types.includes('edited'));
   assert.equal(on.pull_request, undefined);
+  assert.equal(on.pull_request_target, undefined);
   assert.deepEqual(Array.from(on.workflow_run.workflows), [signal.name]);
   assert.deepEqual(Array.from(on.workflow_run.types), ['completed']);
+  assert.ok(on.issues.types.includes('labeled'));
+  assert.ok(on.issues.types.includes('unlabeled'));
   assert.equal(jobs.policy.needs, 'discover');
   assert.equal(jobs.policy.permissions.checks, 'write');
+  assert.equal(jobs.policy.permissions.issues, 'read');
   assert.equal(jobs.discover.permissions.checks, undefined);
-  for (const job of [jobs.discover, jobs.policy]) {
+  assert.deepEqual(Array.from(jobs.triage.needs), ['discover', 'policy']);
+  assert.equal(jobs.triage.permissions.issues, 'write');
+  assert.equal(jobs.triage.permissions.checks, undefined);
+  assert.equal(jobs.triage.permissions.contents, 'read');
+  assert.equal(jobs.triage.permissions['pull-requests'], 'read');
+  assert.ok(jobs.triage.steps.every(step => !step.uses?.startsWith('actions/setup-go@')));
+  for (const job of [jobs.discover, jobs.policy, jobs.triage]) {
     const checkout = job.steps.find(step => step.uses?.startsWith('actions/checkout@'));
     assert.equal(checkout.with.ref, '${{ github.event.repository.default_branch }}');
     assert.equal(checkout.with['persist-credentials'], false);
     assert.ok(job.steps.every(step => !step.uses?.startsWith('actions/download-artifact@')));
   }
+});
+
+test('Issue confirmation and stale-PR sweep workflows run default-branch scripts with scoped permissions', () => {
+  const confirm = workflows.get('issue-confirm-commands.yml');
+  assert.deepEqual(Object.keys(confirm.permissions), []);
+  assert.equal(confirm.on.pull_request_target, undefined);
+  assert.equal(confirm.jobs.confirm.permissions.issues, 'write');
+  assert.equal(confirm.jobs.confirm.permissions.actions, 'write');
+  assert.equal(confirm.jobs.confirm.permissions.contents, 'read');
+  const confirmCheckout = confirm.jobs.confirm.steps.find(step => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(confirmCheckout.with.ref, '${{ github.event.repository.default_branch }}');
+  assert.equal(confirmCheckout.with['persist-credentials'], false);
+
+  const sweep = workflows.get('close-needs-issue.yml');
+  assert.deepEqual(Object.keys(sweep.permissions), []);
+  assert.equal(sweep.on.workflow_dispatch.inputs.dry_run.default, true);
+  assert.equal(sweep.on.workflow_dispatch.inputs.stale_days.default, '14');
+  const sweepStep = sweep.jobs['close-stale'].steps.find(step => step.env?.DRY_RUN);
+  assert.ok(sweepStep.env.DRY_RUN.includes("format('{0}', inputs.dry_run)"));
+  const sweepCheckout = sweep.jobs['close-stale'].steps.find(step => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(sweepCheckout.with.ref, '${{ github.event.repository.default_branch }}');
+  assert.equal(sweepCheckout.with['persist-credentials'], false);
+
+  const prCmds = workflows.get('pr-comment-commands.yml');
+  assert.equal(prCmds.jobs.classify.permissions.actions, 'write');
+  assert.equal(prCmds.jobs.classify.permissions.issues, 'write');
+  assert.equal(prCmds.jobs.commands.permissions.actions, undefined);
 });
 
 for (const [name, workflow] of workflows) {

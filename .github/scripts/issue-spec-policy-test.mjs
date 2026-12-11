@@ -40,6 +40,8 @@ const full = [
     'IssueSpec-Validation: Regression tests passed; live upstream tests not run.',
 ].join('\n');
 
+const lightWithIssue = 'Fixes #501\n\n' + light;
+
 function phaseBody(phase, change = 'resource-access') {
     const previous = phase === 'design' ? '- Proposal Issue: #101\n' : phase === 'implement' ? '- Design Issue: #102\n' : '';
     return '<!-- issue-spec:issue=' + phase + ' change=' + change + ' version=1 -->\n' + previous;
@@ -52,9 +54,15 @@ function fixture(t, options = {}) {
         calls: [], outputs: {}, summaries: [], directory,
         files: options.files ?? [{filename: 'README.md'}],
         comments: {42: options.classification ? [{id: 10, user: {login: 'maintainer'}, body: 'IssueSpec-Classification: lightweight ' + 'a'.repeat(40)}] : [], 101: [], 102: [], 103: []},
-        phases: Object.fromEntries(['proposal', 'design', 'implement'].map((phase, index) =>
-            [101 + index, {number: 101 + index, body: phaseBody(phase), state: 'open'}])),
+        events: {501: [{event: 'labeled', label: {name: 'status: accepted'}, actor: {login: 'triager'}}]},
+        phases: {
+            ...Object.fromEntries(['proposal', 'design', 'implement'].map((phase, index) =>
+                [101 + index, {number: 101 + index, body: phaseBody(phase), state: 'open'}])),
+            501: {number: 501, state: 'open', user: {login: 'reporter'}, labels: [{name: 'status: accepted'}]},
+            ...(options.issues ?? {}),
+        },
         permission: options.permission ?? 'write',
+        permissionsByUser: options.permissionsByUser ?? null,
         status: {ok: true, relationships: {edges: [{kind: 'task-covers-spec', owner: {id: 'TASK-102001'}, target: {id: 'SPEC-101001'}}]}},
         artifacts: {
             101: [{id: 'SPEC-101001', type: 'SPEC', status: 'confirmed'}],
@@ -63,7 +71,8 @@ function fixture(t, options = {}) {
         },
     };
     f.pr = {
-        number: 42, state: 'open', body: options.body ?? light,
+        number: 42, state: 'open', title: options.title ?? 'Fix behavior', body: options.body ?? light,
+        user: {login: options.author ?? 'contributor'},
         head: {sha: 'a'.repeat(40), repo: {full_name: 'contributor/shenyu'}},
         base: {sha: 'b'.repeat(40), ref: 'master'},
         labels: (options.labels ?? []).map(name => ({name})),
@@ -72,9 +81,10 @@ function fixture(t, options = {}) {
     const api = (name, result) => async args => {
         f.calls.push({name, args: structuredClone(args)});
         if (f.fail === name) throw Object.assign(new Error('API unavailable'), {status: 503});
-        return {data: structuredClone(typeof result === 'function' ? result(args) : result)};
+        const value = typeof result === 'function' ? result(args) : result;
+        return {data: structuredClone(value)};
     };
-    const page = (items, args) => items.slice((args.page - 1) * 100, args.page * 100);
+    const page = (items, args) => (items ?? []).slice((args.page - 1) * 100, args.page * 100);
     f.github = {rest: {
         pulls: {
             get: api('pull', () => f.pr),
@@ -82,10 +92,42 @@ function fixture(t, options = {}) {
             list: api('pulls', args => page(f.pulls ?? [f.pr], args)),
         },
         issues: {
-            get: api('issue', args => f.phases[args.issue_number]),
+            get: api('issue', args => {
+                const issue = f.phases[args.issue_number];
+                if (!issue) throw Object.assign(new Error('Not Found'), {status: 404});
+                return issue;
+            }),
             listComments: api('comments', args => page(f.comments[args.issue_number], args)),
+            listEvents: api('events', args => page(f.events[args.issue_number], args)),
+            addLabels: api('add-labels', args => {
+                for (const name of args.labels) {
+                    if (!f.pr.labels.some(l => l.name === name)) f.pr.labels.push({name});
+                }
+                return f.pr.labels;
+            }),
+            removeLabel: api('remove-label', args => {
+                const idx = f.pr.labels.findIndex(l => l.name === args.name);
+                if (idx < 0) throw Object.assign(new Error('Not Found'), {status: 404});
+                f.pr.labels.splice(idx, 1);
+                return {};
+            }),
+            createComment: api('create-comment', args => {
+                const created = {id: 500 + (f.comments[args.issue_number]?.length ?? 0), user: {login: 'github-actions[bot]'}, body: args.body};
+                f.comments[args.issue_number] = f.comments[args.issue_number] ?? [];
+                f.comments[args.issue_number].push(created);
+                return created;
+            }),
+            updateComment: api('update-comment', args => {
+                for (const list of Object.values(f.comments)) {
+                    const found = list.find(c => c.id === args.comment_id);
+                    if (found) found.body = args.body;
+                }
+                return {id: args.comment_id, body: args.body};
+            }),
         },
-        repos: {getCollaboratorPermissionLevel: api('permission', () => ({permission: f.permission}))},
+        repos: {getCollaboratorPermissionLevel: api('permission', args => ({
+            permission: f.permissionsByUser?.[args.username] ?? f.permission,
+        }))},
         checks: {create: api('create-check', {id: 1234}), update: api('update-check', {})},
     }};
     f.core = {
@@ -110,6 +152,7 @@ function fixture(t, options = {}) {
     const args = () => ({github: f.github, context: f.context, core: f.core, directory, number: 42});
     f.prepare = mode => policy.prepare({...args(), mode});
     f.finish = () => policy.finish({...args(), binary: '/trusted/issue-spec', tool: f.tool});
+    f.syncNeedsIssue = () => policy.syncNeedsIssue({github: f.github, context: f.context, core: f.core, number: 42});
     f.run = async mode => { await f.prepare(mode); return f.finish(); };
     return f;
 }
@@ -228,7 +271,7 @@ test('a contributor cannot self-exempt production changes through PR text', asyn
 
 for (const permission of ['write', 'maintain', 'admin']) {
     test('lightweight production fixes can be classified by a verified ' + permission + ' actor', async t => {
-        const f = fixture(t, {files: [{filename: 'pom.xml'}], classification: true, permission});
+        const f = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], classification: true, permission});
         assert.equal((await f.run()).conclusion, 'success');
         assert.equal(f.calls.find(call => call.name === 'permission').args.username, 'maintainer');
     });
@@ -236,13 +279,13 @@ for (const permission of ['write', 'maintain', 'admin']) {
 
 for (const permission of ['read', 'triage', 'none']) {
     test('a ' + permission + ' actor cannot grant lightweight classification', async t => {
-        const f = fixture(t, {files: [{filename: 'pom.xml'}], classification: true, permission});
+        const f = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], classification: true, permission});
         assert.equal((await f.run()).conclusion, 'failure');
     });
 }
 
 test('latest authorized current-head classification wins; missing history grants nothing', async t => {
-    const f = fixture(t, {files: [{filename: 'pom.xml'}], classification: true});
+    const f = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], classification: true});
     f.comments[42].push({id: 11, user: {login: 'maintainer'}, body: 'IssueSpec-Classification: full ' + f.pr.head.sha});
     assert.equal((await f.run()).conclusion, 'failure');
     f.comments[42] = [];
@@ -257,13 +300,168 @@ test('required classification wins even for docs and a maintainer exception', as
 
 test('classification cannot survive a new head, removal, or an untrusted author', async t => {
     for (const variant of ['head', 'deleted', 'untrusted']) {
-        const f = fixture(t, {files: [{filename: 'pom.xml'}], classification: true});
+        const f = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], classification: true});
         await f.prepare();
         if (variant === 'head') f.pr.head.sha = 'c'.repeat(40);
         if (variant === 'deleted') f.comments[42] = [];
         if (variant === 'untrusted') f.permission = 'read';
         assert.equal((await f.finish()).conclusion, 'failure', variant);
     }
+});
+
+test('bot-posted /classify comments are trusted only while the backing maintainer command exists', async t => {
+    const f = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], permissionsByUser: {maintainer: 'write', 'github-actions[bot]': 'none'}});
+    f.comments[42] = [
+        {id: 20, user: {login: 'maintainer'}, body: '/classify lightweight'},
+        {
+            id: 21,
+            user: {login: 'github-actions[bot]'},
+            body: 'IssueSpec-Classification: lightweight ' + f.pr.head.sha + '\n<!-- issue-spec-classify: comment_id=20 actor=maintainer -->',
+        },
+    ];
+    assert.equal((await f.run()).conclusion, 'success');
+
+    // Editing or deleting the backing human comment revokes the bot classification.
+    f.comments[42][0].body = 'Changed my mind';
+    assert.equal((await f.run()).conclusion, 'failure');
+    f.comments[42] = [f.comments[42][1]];
+    assert.equal((await f.run()).conclusion, 'failure');
+
+    // Forged markers by non-bot users or triage-only users do not qualify.
+    f.comments[42] = [
+        {id: 30, user: {login: 'triager'}, body: '/classify lightweight'},
+        {
+            id: 31,
+            user: {login: 'github-actions[bot]'},
+            body: 'IssueSpec-Classification: lightweight ' + f.pr.head.sha + '\n<!-- issue-spec-classify: comment_id=30 actor=triager -->',
+        },
+    ];
+    f.permissionsByUser.triager = 'triage';
+    assert.equal((await f.run()).conclusion, 'failure');
+});
+
+test('parseLinkedIssues extracts same-repo references and ignores comments, fences, pulls and foreign repos', () => {
+    const body = [
+        '<!-- Fixes #1 -->',
+        '```',
+        'Fixes #2',
+        '```',
+        '> Closes #3',
+        'Fixes #101, Related to https://github.com/apache/shenyu/issues/202.',
+        'Closes: #101 and Issue #303',
+        'Fixes https://github.com/apache/other/issues/404',
+        'Fixes https://github.com/apache/shenyu/pull/505',
+        'Fixes https://github.com/apache/shenyu/issues/606#issuecomment-99',
+        'Fixes #707abc',
+    ].join('\n');
+    assert.deepEqual(policy.parseLinkedIssues(body, repo), [101, 202, 303]);
+    assert.equal(policy.parseTitleIssueHint('[ISSUE #8976] Title'), 8976);
+    assert.equal(policy.parseTitleIssueHint('fix(admin): no issue in title'), null);
+});
+
+test('documentation-only diffs are exempt from confirmed-issue gate, while src/test requires a confirmed issue', async t => {
+    assert.equal(policy.documentationOnlyDiff([{filename: 'README.md'}]), true);
+    assert.equal(policy.documentationOnlyDiff([{filename: 'shenyu-common/src/test/java/FooTest.java'}]), false);
+    assert.equal(policy.lightweightDiff([{filename: 'shenyu-common/src/test/java/FooTest.java'}]), true);
+
+    const noIssue = fixture(t, {files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}], title: '[ISSUE #501] Add unit test'});
+    const failed = await noIssue.run();
+    assert.equal(failed.conclusion, 'failure');
+    assert.match(failed.findings.join(' '), /status: accepted/);
+    assert.match(failed.findings.join(' '), /Detected #501 in the PR title only/);
+
+    const withIssue = fixture(t, {body: lightWithIssue, files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}]});
+    assert.equal((await withIssue.run()).conclusion, 'success');
+});
+
+test('confirmed-issue gate exempts dependency bots and issue:exempt label', async t => {
+    for (const options of [
+        {author: 'dependabot[bot]', files: [{filename: 'pom.xml'}], classification: true},
+        {author: 'renovate[bot]', files: [{filename: 'pom.xml'}], classification: true},
+        {labels: ['issue:exempt'], files: [{filename: 'pom.xml'}], classification: true},
+    ]) {
+        const f = fixture(t, options);
+        assert.equal((await f.run()).conclusion, 'success');
+    }
+});
+
+test('confirmed-issue gate rejects unconfirmed, closed, pull-request, missing and rejecting-label issues', async t => {
+    const cases = [
+        {name: 'missing label', issue: {number: 501, state: 'open', user: {login: 'reporter'}, labels: [{name: 'type: bug'}]}, match: /status: accepted/},
+        {name: 'closed issue', issue: {number: 501, state: 'closed', user: {login: 'reporter'}, labels: [{name: 'status: accepted'}]}, match: /closed/},
+        {name: 'pull request', issue: {number: 501, state: 'open', pull_request: {}, user: {login: 'reporter'}, labels: [{name: 'status: accepted'}]}, match: /pull request/},
+        {name: 'invalid label', issue: {number: 501, state: 'open', user: {login: 'reporter'}, labels: [{name: 'status: accepted'}, {name: 'status: invalid'}]}, match: /non-confirmable/},
+        {name: 'discussion label', issue: {number: 501, state: 'open', user: {login: 'reporter'}, labels: [{name: 'status: accepted'}, {name: 'type: discussion'}]}, match: /non-confirmable/},
+        {name: 'non-existent issue', issue: undefined, match: /does not exist/},
+    ];
+    for (const c of cases) {
+        const f = fixture(t, {body: lightWithIssue, files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}]});
+        if (c.issue) f.phases[501] = c.issue;
+        else delete f.phases[501];
+        const result = await f.run();
+        assert.equal(result.conclusion, 'failure', c.name);
+        assert.equal(result.incomplete, false, c.name);
+        assert.match(result.findings.join(' '), c.match, c.name);
+    }
+});
+
+test('self-authored confirmed issues pass with confirmer audit trail in check summary', async t => {
+    const thirdParty = fixture(t, {
+        author: 'alice',
+        body: lightWithIssue,
+        files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}],
+        issues: {501: {number: 501, state: 'open', user: {login: 'alice'}, labels: [{name: 'status: accepted'}]}},
+    });
+    thirdParty.events[501] = [{event: 'labeled', label: {name: 'status: accepted'}, actor: {login: 'committer'}}];
+    assert.equal((await thirdParty.run()).conclusion, 'success');
+    assert.match(thirdParty.summaries[0], /self-authored issue confirmed by @committer/);
+
+    const selfConfirmed = fixture(t, {
+        author: 'committer',
+        body: lightWithIssue,
+        files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}],
+        issues: {501: {number: 501, state: 'open', user: {login: 'committer'}, labels: [{name: 'status: accepted'}]}},
+    });
+    selfConfirmed.events[501] = [{event: 'labeled', label: {name: 'status: accepted'}, actor: {login: 'committer'}}];
+    assert.equal((await selfConfirmed.run()).conclusion, 'success');
+    assert.match(selfConfirmed.summaries[0], /same as PR author; reviewer must independently verify/);
+});
+
+test('linked issue label removal during validation invalidates the observed candidate', async t => {
+    const f = fixture(t, {body: lightWithIssue, files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}]});
+    await f.prepare();
+    f.phases[501].labels = [];
+    const result = await f.finish();
+    assert.equal(result.incomplete, true);
+    assert.match(result.findings.join(' '), /Linked issue state or labels changed/);
+});
+
+test('syncNeedsIssue adds label and upserts one guidance comment, then removes label once confirmed', async t => {
+    const f = fixture(t, {files: [{filename: 'shenyu-common/src/test/java/FooTest.java'}], title: '[ISSUE #501] Fix'});
+    const first = await f.syncNeedsIssue();
+    assert.equal(first.labeled, true);
+    assert.ok(f.pr.labels.some(l => l.name === 'needs-issue'));
+    assert.equal(f.calls.filter(c => c.name === 'create-comment').length, 1);
+
+    // Repeating with same state does not duplicate or unnecessarily update comment.
+    const second = await f.syncNeedsIssue();
+    assert.equal(second.labeled, true);
+    assert.equal(f.calls.filter(c => c.name === 'create-comment').length, 1);
+    assert.equal(f.calls.filter(c => c.name === 'update-comment').length, 0);
+
+    // Linking an unconfirmed issue updates the existing guidance comment in place.
+    f.pr.body = lightWithIssue;
+    f.phases[501].labels = [];
+    await f.syncNeedsIssue();
+    assert.equal(f.calls.filter(c => c.name === 'update-comment').length, 1);
+    assert.match(f.comments[42][0].body, /does not carry the `status: accepted` label yet/);
+
+    // Confirming the issue removes needs-issue and marks the guidance comment resolved.
+    f.phases[501].labels = [{name: 'status: accepted'}];
+    const resolved = await f.syncNeedsIssue();
+    assert.equal(resolved.labeled, false);
+    assert.ok(!f.pr.labels.some(l => l.name === 'needs-issue'));
+    assert.match(f.comments[42][0].body, /Confirmed issue requirement satisfied/);
 });
 
 test('file pagination and rename classification do not inspect only the first page', async t => {
@@ -280,7 +478,7 @@ test('truncated file listings and permission API failure are inconclusive', asyn
     assert.equal((await f.run()).incomplete, true);
     f.pr.changed_files = 3000;
     assert.match((await f.run()).findings.join(' '), /file-list bounds/);
-    const g = fixture(t, {files: [{filename: 'pom.xml'}], classification: true});
+    const g = fixture(t, {body: lightWithIssue, files: [{filename: 'pom.xml'}], classification: true});
     g.fail = 'permission';
     assert.equal((await g.run()).incomplete, true);
 });
@@ -395,6 +593,27 @@ test('linked phase and comment edits find PRs beyond the first list page', async
     assert.deepEqual(await policy.discover(f), [42]);
 });
 
+test('issue confirmation label and state events discover only PRs linking that issue', async t => {
+    const f = fixture(t, {body: lightWithIssue});
+    f.pulls = [{number: 41, body: 'Fixes #999\n' + light}, f.pr];
+    f.context.eventName = 'issues';
+
+    f.context.payload = {action: 'labeled', label: {name: 'status: accepted'}, issue: {number: 501, body: 'Bug report'}};
+    assert.deepEqual(await policy.discover(f), [42]);
+
+    f.context.payload = {action: 'unlabeled', label: {name: 'status: invalid'}, issue: {number: 501, body: 'Bug report'}};
+    assert.deepEqual(await policy.discover(f), [42]);
+
+    f.context.payload = {action: 'closed', issue: {number: 501, body: 'Bug report', labels: [{name: 'status: accepted'}]}};
+    assert.deepEqual(await policy.discover(f), [42]);
+
+    // Unrelated label events must not scan all PRs.
+    const callsBefore = f.calls.length;
+    f.context.payload = {action: 'labeled', label: {name: 'type: bug'}, issue: {number: 501, body: 'Bug report'}};
+    assert.deepEqual(await policy.discover(f), []);
+    assert.equal(f.calls.length, callsBefore);
+});
+
 test('ordinary discussion and PR comments do not cause repository-wide scanning', async t => {
     const f = fixture(t);
     f.context.eventName = 'issue_comment';
@@ -405,31 +624,38 @@ test('ordinary discussion and PR comments do not cause repository-wide scanning'
     assert.equal(f.calls.length, 0);
 });
 
-test('classification comment creation, editing and deletion rerun only the affected PR', async t => {
+test('classification and /classify comment creation, editing and deletion rerun only the affected PR', async t => {
     const f = fixture(t);
     f.context.eventName = 'issue_comment';
-    const body = 'IssueSpec-Classification: lightweight ' + f.pr.head.sha;
-    for (const action of ['created', 'edited', 'deleted']) {
-        f.context.payload = {action, issue: {number: 42, pull_request: {}}, comment: {body}};
-        assert.deepEqual(await policy.discover(f), [42], action);
+    for (const body of ['IssueSpec-Classification: lightweight ' + f.pr.head.sha, '/classify lightweight']) {
+        for (const action of ['created', 'edited', 'deleted']) {
+            f.context.payload = {action, issue: {number: 42, pull_request: {}}, comment: {body}};
+            assert.deepEqual(await policy.discover(f), [42], action + ' ' + body);
+        }
+        f.context.payload.comment.body = 'Classification removed';
+        f.context.payload.action = 'edited';
+        f.context.payload.changes = {body: {from: body}};
+        assert.deepEqual(await policy.discover(f), [42]);
     }
-    f.context.payload.comment.body = 'Classification removed';
-    f.context.payload.action = 'edited';
-    f.context.payload.changes = {body: {from: body}};
-    assert.deepEqual(await policy.discover(f), [42]);
     assert.equal(f.calls.length, 0);
 });
 
-test('repository rollout retains required checks and tests the checker in unprivileged CI', () => {
+test('repository rollout retains required checks, isolates triage permissions and tests the checker in unprivileged CI', () => {
     const workflow = readFileSync(new URL('.github/workflows/issue-spec-policy.yml', root), 'utf8');
     assert.match(workflow, /^  workflow_run:$/m);
     assert.doesNotMatch(workflow, /pull_request_target:/);
+    assert.match(workflow, /types: \[edited, deleted, closed, reopened, labeled, unlabeled\]/);
     assert.match(workflow, /types: \[created, edited, deleted\]/);
     assert.match(workflow, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
     assert.doesNotMatch(workflow, /pull_request\.head|pull_request\.base|secrets\./);
     assert.match(workflow, /persist-credentials: false/);
     assert.match(workflow, /checks: write/);
-    assert.doesNotMatch(workflow, /contents: write|issues: write|pull-requests: write/);
+    assert.doesNotMatch(workflow, /contents: write|pull-requests: write/);
+    const policySection = workflow.slice(workflow.indexOf('  policy:'), workflow.indexOf('  triage:'));
+    assert.doesNotMatch(policySection, /issues: write/);
+    const triageSection = workflow.slice(workflow.indexOf('  triage:'));
+    assert.match(triageSection, /issues: write/);
+    assert.doesNotMatch(triageSection, /checks: write|setup-go/);
     assert.match(workflow, /if: always\(\) && steps\.prepare\.outputs\.prepared == 'true'/);
     assert.match(readFileSync(new URL('.github/workflows/ci.yml', root), 'utf8'), /node --test \.github\/scripts\/issue-spec-policy-test\.mjs/);
     assert.doesNotMatch(readFileSync(new URL('.asf.yaml', root), 'utf8'), /- issue-spec-policy/);

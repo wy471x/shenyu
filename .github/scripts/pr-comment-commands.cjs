@@ -21,6 +21,11 @@ function noArguments(argument) {
     return argument === '' ? {} : null;
 }
 
+function classifyArgument(argument) {
+    const mode = argument.toLowerCase();
+    return ['lightweight', 'full'].includes(mode) ? {mode} : null;
+}
+
 function userArguments(argument, required) {
     if (!argument && !required) {
         return {users: []};
@@ -75,15 +80,19 @@ function isClosedPullRequest(pullRequest) {
     return pullRequest.state === 'closed';
 }
 
-async function authorize(pullRequest, context, github) {
-    if (context.payload.comment.user.login.toLowerCase() === pullRequest.user.login.toLowerCase()) {
-        return true;
-    }
+async function hasMaintainerPermission(context, github) {
     const {data: access} = await github.rest.repos.getCollaboratorPermissionLevel({
         ...context.repo,
         username: context.payload.comment.user.login,
     });
     return ['write', 'maintain', 'admin'].includes(access.permission);
+}
+
+async function authorize(pullRequest, context, github) {
+    if (context.payload.comment.user.login.toLowerCase() === pullRequest.user.login.toLowerCase()) {
+        return true;
+    }
+    return hasMaintainerPermission(context, github);
 }
 
 async function addLabel({context, github}, label) {
@@ -189,6 +198,32 @@ async function reopenPullRequest({context, github, pullRequest}) {
     return true;
 }
 
+async function classifyPullRequest({context, github, pullRequest}, command) {
+    if (!await hasMaintainerPermission(context, github)) {
+        return false;
+    }
+    const actor = context.payload.comment.user.login;
+    const commentId = context.payload.comment.id;
+    const body = [
+        `IssueSpec-Classification: ${command.mode} ${pullRequest.head.sha}`,
+        `<!-- issue-spec-classify: comment_id=${commentId} actor=${actor} -->`,
+        '',
+        `Classified via \`/classify ${command.mode}\` by @${actor}.`,
+    ].join('\n');
+    await github.rest.issues.createComment({
+        ...context.repo,
+        issue_number: context.payload.issue.number,
+        body,
+    });
+    await github.rest.actions.createWorkflowDispatch({
+        ...context.repo,
+        workflow_id: 'issue-spec-policy.yml',
+        ref: 'master',
+        inputs: {pull_request: String(context.payload.issue.number)},
+    });
+    return true;
+}
+
 async function retestPullRequest({context, github, core, pullRequest}) {
     if (!pullRequest.head.repo) {
         return false;
@@ -279,6 +314,7 @@ const COMMANDS = Object.freeze({
     unhold: {parse: noArguments, execute: ({context, github}) => removeLabel({context, github}, 'hold'), requiresOpen: false},
     close: {parse: noArguments, execute: closePullRequest, requiresOpen: true},
     reopen: {parse: noArguments, execute: reopenPullRequest, requiresOpen: false},
+    classify: {parse: classifyArgument, execute: classifyPullRequest, requiresOpen: true},
     retest: {parse: noArguments, execute: retestPullRequest, requiresOpen: true},
 });
 

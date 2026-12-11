@@ -22,14 +22,41 @@ planning until a maintainer classifies a behavior-preserving change.
 
 A maintainer with current write, maintain or admin permission may post a PR
 comment containing `IssueSpec-Classification: lightweight <40-character-head-SHA>`
-to classify such a change. The newest authorized comment for that exact head
-wins; `IssueSpec-Classification: full <SHA>` revokes the exception. A new commit
-needs renewed classification. Editing/deleting these comments triggers another
-check, and missing history or permission evidence grants no exception.
-The PR still needs a substantive reason and validation description.
+(or run `/classify lightweight` on the PR, which posts the head-bound
+classification and dispatches re-evaluation) to classify such a change. The
+newest authorized comment for that exact head wins;
+`IssueSpec-Classification: full <SHA>` (or `/classify full`) revokes the
+exception. A new commit needs renewed classification. Editing or deleting these
+comments (including the backing `/classify` comment) triggers another check and
+revokes the exception, and missing history or permission evidence grants no
+exception. The PR still needs a substantive reason and validation description.
 The maintainer-managed `issuespec:required` label takes precedence.
-CI never creates labels or edits issues. A new feature cannot qualify merely
-by being small. Classification is scoped planning advice, not review approval.
+A new feature cannot qualify merely by being small. Classification is scoped
+planning advice, not review approval.
+
+## Confirmed issue requirement
+
+Non-documentation pull requests (including `src/test/` changes) must reference
+an open repository issue confirmed by a maintainer unless they use **full**
+IssueSpec planning (which already requires confirmed SPECs), come from an
+automated dependency bot (`dependabot[bot]` or `renovate[bot]`), or carry the
+maintainer-applied `issue:exempt` label (for example, emergency reverts).
+
+- Link the open issue in the PR description using `Fixes #<number>`,
+  `Closes #<number>`, `Resolves #<number>` or `Related to #<number>` (or the
+  full issue URL).
+- A maintainer with `triage`, `write`, `maintain` or `admin` permission confirms
+  an issue by adding the `status: accepted` label or commenting `/confirm` on
+  the issue (`/unconfirm` removes it and re-evaluates linked PRs). Issues
+  carrying `status: invalid`, `status: wontfix`, `type: duplicate`,
+  `type: discussion` or `status:  discuss` cannot satisfy the gate.
+- When a PR author also authored the linked issue, the check summary records who
+  confirmed it so reviewers can independently verify issue value.
+- If a PR fails the confirmed-issue gate, the isolated triage job applies the
+  `needs-issue` label and maintains a single guidance comment, removing the
+  label automatically once the gate passes. A daily sweep closes PRs still
+  carrying `needs-issue` after 14 days without updates (add `hold` to pause
+  auto-closing; the sweep defaults to dry-run during observation).
 
 The path classifier is conservative routing, not a semantic proof. Reviewers
 check whether documentation or tests actually change a public contract and
@@ -144,6 +171,9 @@ Local checks:
 
 ~~~bash
 node --test .github/scripts/issue-spec-policy-test.mjs
+node --test .github/scripts/pr-comment-commands-test.mjs
+node --test .github/scripts/issue-confirm-commands-test.mjs
+node --test .github/scripts/close-needs-issue-test.mjs
 node --test .github/scripts/test-ci-workflows.mjs
 issue-spec workflow validate --repo apache/shenyu --json
 ~~~

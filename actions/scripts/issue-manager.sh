@@ -156,16 +156,38 @@ normalize_user() {
   echo "${u#@}"
 }
 
+has_triage_permission() {
+  local encoded_user perm
+  encoded_user=$(printf "%s" "${COMMENT_USER}" | jq -s -R -r @uri)
+  perm=$(api GET "/repos/${OWNER}/${REPO}/collaborators/${encoded_user}/permission" | jq -r '.permission // empty' 2>/dev/null || true)
+  case "$perm" in
+    triage|write|maintain|admin) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_protected_governance_label() {
+  local lower
+  lower=$(printf "%s" "$1" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    "status: accepted"|"needs-issue"|"issue:exempt"|"issuespec:required"|issue-spec/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 process_command() {
   local line="$1"
   line="$(echo "$line" | sed -e 's/^\s*//' -e 's/\s*$//')"
   # Do not replay PR commands owned by the dedicated created-comment workflows.
   if [ "$IS_PULL_REQUEST" = true ]; then
     case "$line" in
-      \/assign*|\/unassign*|\/close|\/reopen|\/lgtm|\/unlgtm|\/cc*|\/uncc*|\/hold|\/unhold|\/retest) return ;;
+      \/assign*|\/unassign*|\/close|\/reopen|\/lgtm|\/unlgtm|\/cc*|\/uncc*|\/hold|\/unhold|\/retest|\/classify*) return ;;
     esac
   fi
   case "$line" in
+    \/confirm|\/unconfirm|\/classify*)
+      return
+      ;;
     \/assign*)
       args="${line#\/assign}"
       args="$(echo "$args" | sed -e 's/^\s*//' -e 's/\s*$//')"
@@ -201,7 +223,11 @@ process_command() {
       remove_label "lgtm"
       ;;
     \/approve)
-      add_label "approved"
+      if has_triage_permission; then
+        add_label "approved"
+      else
+        echo "Unauthorized /approve by ${COMMENT_USER}; ignoring." >&2
+      fi
       ;;
     \/area*)
       lbl="${line#\/area}"
@@ -224,10 +250,14 @@ process_command() {
     \/remove*)
       lbl="${line#\/remove}"
       lbl="$(echo "$lbl" | sed -e 's/^\s*//' -e 's/\s*$//')"
-      if [ -n "$lbl" ]; then
+      if [ -z "$lbl" ]; then
+        echo "Error: /remove requires a label name (e.g., /remove bug)" >&2
+      elif is_protected_governance_label "$lbl"; then
+        echo "Refusing to remove protected governance label: $lbl" >&2
+      elif has_triage_permission; then
         remove_label "$lbl"
       else
-        echo "Error: /remove requires a label name (e.g., /remove bug)" >&2
+        echo "Unauthorized /remove by ${COMMENT_USER}; ignoring." >&2
       fi
       ;;
     \/close)

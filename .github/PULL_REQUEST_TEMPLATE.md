@@ -1,4 +1,6 @@
-<!-- Describe your PR here; e.g. Fixes #issueNo -->
+<!-- Link an open maintainer-confirmed (`status: accepted`) issue in the PR body,
+     e.g. `Fixes #issueNo` or `Related to #issueNo` (exempt for documentation-only PRs
+     or full IssueSpec plans). -->
 
 ## Problem and change
 
